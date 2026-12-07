@@ -153,14 +153,29 @@ app.post("/api/submit", async (req, res) => {
       if (refs[media].length >= spec.max) throw new Error(`${model.label} takes at most ${spec.max} ${media} references`);
       refs[media].push(e);
     }
-    if (refs.image.length < model.images.min) {
+    if (refs.image.length < (model.images?.min ?? 0)) {
       throw new Error(`${model.label} needs at least ${model.images.min} input image`);
     }
+
+    // named inputs (first frame, last frame, soundtrack): one file each, keyed by fal field
+    const sentNamed = b.named && typeof b.named === "object" ? b.named : {};
+    const named = {};
+    for (const n of model.named) {
+      const e = sentNamed[n.field];
+      if (!e) continue;
+      if (e.media && e.media !== n.media) throw new Error(`${n.label} takes ${n.media}, not ${e.media}`);
+      named[n.field] = e;
+    }
+
+    // dry run before uploading, so a rule the model's validate() rejects fails without upload time
+    buildInput(model, b, { ...refs, named });
 
     let n = 0;
     for (const media of Object.keys(refs)) {
       for (let i = 0; i < refs[media].length; i++) refs[media][i] = await toRemoteUrl(refs[media][i], n++);
     }
+    for (const field of Object.keys(named)) named[field] = await toRemoteUrl(named[field], n++);
+    refs.named = named;
 
     const input = buildInput(model, b, refs);
     const { request_id } = await fal.queue.submit(model.id, { input });

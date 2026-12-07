@@ -8,6 +8,7 @@ let MAX_SLOTS = 3;
 
 const state = {
   slots: [null, null, null],   // { src, name, kind: 'data'|'url', media: 'image'|'video'|'audio', w, h, dur }
+  named: {},                   // fal field -> slot, for named inputs (first frame, soundtrack); kept across tabs
   models: [],
   paramSpecs: {},              // the PARAMS vocabulary from models/_schema.js
   paramEls: {},                // name -> { el, spec } for the controls on screen
@@ -31,6 +32,9 @@ const mediaOfUrl = (url) =>
   /\.(mp4|webm|mov|m4v)(\?|$)/i.test(url) ? "video"
   : /\.(mp3|wav|m4a|ogg|flac|aac)(\?|$)/i.test(url) ? "audio"
   : "image";
+/** PARAMS entry with the current model's overrides applied (mirrors paramSpec in models/_schema.js). */
+const specOf = (name) => state.paramSpecs[name] && { ...state.paramSpecs[name], ...state.model?.overrides?.[name] };
+const namedInputs = () => state.model?.named || [];
 const runLabel = () => (state.model?.output === "video" ? "Generate video" : "Run edit");
 
 /* --------------------------------------------------------------- toasts -- */
@@ -162,11 +166,15 @@ function applyModel(key) {
   state.slots.length = MAX_SLOTS;
   for (let i = 0; i < MAX_SLOTS; i++) if (!state.slots[i]) state.slots[i] = null;
   const kinds = acceptedMedia(m);
-  $("slotHint").textContent = kinds.length > 1
+  $("slots").hidden = !m.slots;
+  $("slotHint").textContent = !m.slots
+    ? `${m.named.map((n) => n.label).join(" / ")} · all optional · drag, click or paste`
+    : kinds.length > 1
     ? `${kinds.join(" / ")} · up to ${m.slots} · drag, click or paste`
     : m.slots === 1 ? "1 image · drag, click or paste"
     : `up to ${m.slots} images · drag, click or paste`;
   renderSlots();
+  renderNamed();
   if (!$("run").disabled) $("run").textContent = runLabel();
 
   renderParams(m);
@@ -174,11 +182,11 @@ function applyModel(key) {
 
   const dims = m.size.kind === "dims";
   $("sizeBlock").hidden = !dims;
-  $("aspectField").hidden = dims;
+  $("aspectField").hidden = m.size.kind !== "aspect";
   if (dims) {
     for (const b of $("sizeMode").children) b.hidden = !m.size.modes.includes(b.dataset.mode);
     if (!m.size.modes.includes(sizeCtl.mode)) sizeCtl.setMode(m.size.modes[0]);
-  } else {
+  } else if (m.size.kind === "aspect") {
     const sel = $("aspect_ratio");
     sel.innerHTML = m.size.options.map((o) => `<option value="${o}">${o || "match input"}</option>`).join("");
     sel.value = readForm().aspectByModel?.[m.key] ?? m.size.default ?? m.size.options[0];
@@ -196,7 +204,7 @@ function renderParams(model) {
   state.paramEls = {};
 
   for (const name of model.params) {
-    const spec = state.paramSpecs[name];
+    const spec = specOf(name);
     if (!spec) continue;
     const dflt = model.defaults?.[name] ?? spec.default;
     const wrap = document.createElement(spec.type === "toggle" ? "div" : "label");
@@ -273,6 +281,56 @@ const paramVal = (name, dflt) => (state.paramEls[name] ? paramValues()[name] : d
 
 const previewSrc = (s) => (s.kind === "url" ? "/api/fetch?url=" + encodeURIComponent(s.src) : s.src);
 
+/** Thumbnail markup for a filled slot of any media type. */
+function slotView(s) {
+  return s.media === "video" ? `<video src="${previewSrc(s)}" muted preload="metadata"></video>`
+    : s.media === "audio" ? `<div class="ph"><b>♪</b>${escapeHtml(s.name || "audio")}</div>`
+    : `<img src="${previewSrc(s)}" alt="">`;
+}
+
+/** Drag-over highlight and drop handling shared by both slot rows. */
+function wireDrop(el, onDrop) {
+  el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drag"); });
+  el.addEventListener("dragleave", () => el.classList.remove("drag"));
+  el.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    el.classList.remove("drag");
+    await onDrop(e);
+  });
+}
+
+/** One slot per named input: a fixed fal field such as image_url, with its own label and media type. */
+function renderNamed() {
+  const wrap = $("namedSlots");
+  const list = namedInputs();
+  wrap.hidden = !list.length;
+  wrap.innerHTML = "";
+  wrap.style.setProperty("--cols", String(Math.max(3, list.length)));
+  for (const n of list) {
+    const s = state.named[n.field];
+    const ok = s && s.media === n.media;
+    const el = document.createElement("div");
+    el.className = "slot named" + (s ? " filled" : "") + (s && !ok ? " unused" : "");
+    if (s) {
+      el.innerHTML = `${slotView(s)}
+        <span class="tag">${n.label}${s.dur ? ` · ${s.dur.toFixed(1)}s` : ""}${ok ? "" : " · not used"}</span>
+        <button class="kill" title="Remove">✕</button>`;
+      el.querySelector(".kill").onclick = (e) => { e.stopPropagation(); setNamed(n.field, null); };
+    } else {
+      el.innerHTML = `<div class="ph"><b>+</b>${n.label}</div>`;
+      el.onclick = () => pickFile(n.media, (f) => setNamedFromFile(n, f));
+    }
+    el.title = n.field;
+    wireDrop(el, async (e) => {
+      const file = [...(e.dataTransfer.files || [])].find((f) => mediaOfType(f.type) === n.media);
+      if (file) return setNamedFromFile(n, file);
+      const text = (e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "").trim();
+      if (/^https?:\/\//i.test(text)) setNamedFromUrl(n, text);
+    });
+    wrap.appendChild(el);
+  }
+}
+
 function renderSlots() {
   const wrap = $("slots");
   wrap.innerHTML = "";
@@ -287,37 +345,27 @@ function renderSlots() {
     el.dataset.i = String(i);
     if (s) {
       const n = unused ? "" : ` ${(counts[s.media] = (counts[s.media] || 0) + 1)}`;
-      const view = s.media === "video" ? `<video src="${previewSrc(s)}" muted preload="metadata"></video>`
-        : s.media === "audio" ? `<div class="ph"><b>♪</b>${escapeHtml(s.name || "audio")}</div>`
-        : `<img src="${previewSrc(s)}" alt="">`;
-      el.innerHTML = `${view}
+      el.innerHTML = `${slotView(s)}
          <span class="tag">${s.media}${n}${s.dur ? ` · ${s.dur.toFixed(1)}s` : ""}${unused ? " · not used" : ""}</span>
          <button class="kill" title="Remove">✕</button>`;
     } else {
       el.innerHTML = `<div class="ph"><b>+</b>${multi ? "reference" : `image ${i + 1}`}</div>`;
     }
 
-    if (!s) el.onclick = () => pickFile(i);
+    if (!s) el.onclick = () => pickFile(acceptedMedia(state.model), (f) => setSlotFromFile(i, f));
     const kill = el.querySelector(".kill");
     if (kill) kill.onclick = (e) => { e.stopPropagation(); setSlot(i, null); };
-
-    el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drag"); });
-    el.addEventListener("dragleave", () => el.classList.remove("drag"));
-    el.addEventListener("drop", async (e) => {
-      e.preventDefault();
-      el.classList.remove("drag");
-      await handleDrop(e, i);
-    });
+    wireDrop(el, (e) => handleDrop(e, i));
 
     wrap.appendChild(el);
   }
 }
 
-function pickFile(i) {
+function pickFile(media, onFile) {
   const inp = document.createElement("input");
   inp.type = "file";
-  inp.accept = acceptedMedia(state.model).map((k) => `${k}/*`).join(",");
-  inp.onchange = async () => { if (inp.files[0]) await setSlotFromFile(i, inp.files[0]); };
+  inp.accept = [].concat(media).map((k) => `${k}/*`).join(",");
+  inp.onchange = async () => { if (inp.files[0]) await onFile(inp.files[0]); };
   inp.click();
 }
 
@@ -353,21 +401,47 @@ function measure(slot, done) {
   el.src = src;
 }
 
-/** Single entry point for filling a slot: renders, then measures for the size panel. */
-function setSlot(i, slot) {
-  state.slots[i] = slot;
-  renderSlots();
+/** Measures a newly placed slot, then refreshes the size panel and the cost line. */
+function afterPlace(slot, stillThere, rerender) {
   syncJson();
   const known = slot && (slot.media === "image" ? slot.w && slot.h : slot.dur);
   if (slot && !known) {
     measure(slot, () => {
-      if (state.slots[i] !== slot) return;
-      if (slot.media !== "image") renderSlots();   // the tag shows the measured duration
+      if (!stillThere()) return;
+      if (slot.media !== "image") rerender();   // the tag shows the measured duration
       sizeCtl.onBaseChange();
     });
   } else {
     sizeCtl.onBaseChange();
   }
+}
+
+/** Single entry point for filling a reference slot. */
+function setSlot(i, slot) {
+  state.slots[i] = slot;
+  renderSlots();
+  afterPlace(slot, () => state.slots[i] === slot, renderSlots);
+}
+
+/** Single entry point for filling a named input. */
+function setNamed(field, slot) {
+  if (slot) state.named[field] = slot;
+  else delete state.named[field];
+  renderNamed();
+  afterPlace(slot, () => state.named[field] === slot, renderNamed);
+}
+
+function setNamedFromUrl(n, url) {
+  const media = mediaOfUrl(url);
+  if (media !== n.media) return toast(`The ${n.label} takes ${n.media}, not ${media}`, "err");
+  setNamed(n.field, { src: url, name: url.split("/").pop(), kind: "url", media });
+}
+
+async function setNamedFromFile(n, file) {
+  const media = mediaOfType(file.type);
+  if (media !== n.media) return toast(`The ${n.label} takes ${n.media}, not ${media || file.type || "this file type"}`, "err");
+  const slot = await readSlotFile(file, media, n.maxMB);
+  if (slot) setNamed(n.field, slot);
 }
 
 function firstEmpty() {
@@ -378,13 +452,11 @@ function firstEmpty() {
 // the whole file travels to the local server as a base64 data URI, so keep these well under its body limit
 const MAX_MB = { image: 24, video: 100, audio: 25 };
 
-async function setSlotFromFile(i, file) {
-  const media = mediaOfType(file.type);
-  if (!accepts(state.model, media)) {
-    return toast(`${state.model.label} does not take ${media || file.type || "this file type"} references`, "err");
-  }
-  if (file.size > MAX_MB[media] * 1024 * 1024) {
-    return toast(`${file.name || media} is over ${MAX_MB[media]} MB — please shrink it first`, "err");
+/** File -> slot object as a data URI, or null (with a toast) when it is too big. */
+async function readSlotFile(file, media, maxMB = MAX_MB[media]) {
+  if (file.size > maxMB * 1024 * 1024) {
+    toast(`${file.name || media} is over ${maxMB} MB — please shrink it first`, "err");
+    return null;
   }
   const src = await new Promise((res, rej) => {
     const fr = new FileReader();
@@ -392,21 +464,45 @@ async function setSlotFromFile(i, file) {
     fr.onerror = rej;
     fr.readAsDataURL(file);
   });
-  setSlot(i, { src, name: file.name || `${media}-${i + 1}`, kind: "data", media });
+  return { src, name: file.name || media, kind: "data", media };
+}
+
+async function setSlotFromFile(i, file) {
+  const media = mediaOfType(file.type);
+  if (!accepts(state.model, media)) {
+    return toast(`${state.model.label} does not take ${media || file.type || "this file type"} references`, "err");
+  }
+  const slot = await readSlotFile(file, media);
+  if (slot) setSlot(i, slot);
+}
+
+/**
+ * Where pasted media goes: the reference grid if the model has one that takes it, otherwise
+ * the first empty named input of that media type (or the first one of that type if all are full).
+ */
+function pasteTarget(media) {
+  if (state.model?.slots && accepts(state.model, media)) return { slot: firstEmpty() };
+  const fits = namedInputs().filter((n) => n.media === media);
+  const n = fits.find((x) => !state.named[x.field]) || fits[0];
+  return n ? { named: n } : null;
 }
 
 document.addEventListener("paste", async (e) => {
   // An image on the clipboard always fills a slot, even while the prompt has focus.
-  const item = [...(e.clipboardData?.items || [])].find((it) => accepts(state.model, mediaOfType(it.type)));
+  const item = [...(e.clipboardData?.items || [])].find((it) => pasteTarget(mediaOfType(it.type)));
   if (item) {
     e.preventDefault();
-    return setSlotFromFile(firstEmpty(), item.getAsFile());
+    const t = pasteTarget(mediaOfType(item.type));
+    return t.named ? setNamedFromFile(t.named, item.getAsFile()) : setSlotFromFile(t.slot, item.getAsFile());
   }
   const inField = document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName);
   const txt = (e.clipboardData?.getData("text") || "").trim();
   if (inField || !/^https?:\/\/\S+\.(png|jpe?g|webp|gif|mp4|webm|mov|m4v|mp3|wav|m4a|ogg|flac|aac)/i.test(txt)) return;
+  const t = pasteTarget(mediaOfUrl(txt));
+  if (!t) return;
   e.preventDefault();
-  setSlotFromUrl(firstEmpty(), txt);
+  if (t.named) setNamedFromUrl(t.named, txt);
+  else setSlotFromUrl(t.slot, txt);
 });
 
 /* ----------------------------------------------------------- size panel -- */
@@ -423,9 +519,11 @@ const sizeCtl = {
   lockAR: false,          // off by default: typing an exact W and H should not fight itself
   ratio: 1024 / 1536,
 
+  /** The image whose geometry the output follows: a first or last frame if the model has one, else image 1. */
   base() {
-    const s = state.slots.find(Boolean);
-    return s && s.w && s.h ? { w: s.w, h: s.h } : null;
+    const frames = namedInputs().filter((n) => n.media === "image").map((n) => state.named[n.field]);
+    const s = [...frames, ...usedSlots()].find((x) => x?.media === "image" && x.w && x.h);
+    return s ? { w: s.w, h: s.h } : null;
   },
 
   maxPx() { return state.model?.size?.max || MAX_PX; },
@@ -524,7 +622,7 @@ const sizeCtl = {
     const cost = costLabel(eff);
     $("sizeCost").value = cost;
     $("aspectCost").value = cost;
-    const refVideo = state.model?.pricing?.perSecond &&
+    const refVideo = state.model?.pricing?.perSecond && !state.model.pricing.refTokens &&
       state.slots.some((s) => s?.media === "video" && accepts(state.model, "video"));
     $("runCost").textContent = cost
       ? `estimated ${cost.replace(/^.*· /, "")} per run`
@@ -612,9 +710,14 @@ function costLabel(eff) {
   const n = paramVal("num_images", 1) || 1;
   const p = m.pricing || {};
   if (p.perSecond) {
+    const by = p.by || "video_resolution";
     const secs = paramVal("duration", 5);
-    const rate = p.perSecond[paramVal("video_resolution", "1080p")] ?? 0;
-    return `${secs} s · $${(secs * rate).toFixed(2)}`;
+    const rate = p.perSecond[paramVal(by, specOf(by)?.default)] ?? 0;
+    const base = `${secs} s · $${(secs * rate).toFixed(2)}`;
+    if (!p.refTokens) return base;
+    const tokens = refTokenEstimate();
+    const extra = Math.max(0, tokens - p.refTokens.included) * p.refTokens.perThousand / 1000;
+    return extra > 0 ? `${base} + ~$${extra.toFixed(2)} refs` : base;
   }
   if (p.mp) {
     if (!eff) return "";
@@ -628,6 +731,41 @@ function costLabel(eff) {
     return `$${(p.perImage * mult * n).toFixed(2)}`;
   }
   return "";
+}
+
+/**
+ * Reference tokens for MiniMax H3 reference-to-video, worked back from fal's published examples:
+ * a reference image is 32 tokens on its short side by 32 × (long/short) on the long side
+ * (1:1 = 1,024, 16:9 = 1,824, 5:2 = 2,560); a frame image is (w/32)(h/32) at the output canvas
+ * (576 for 1:1 at 768P); a reference video is its canvas tokens × ~6.4 per second (12,480 for
+ * 5 s of 16:9 at 480P, 32,256 at 768P); audio is about 80 per second. An estimate, not a quote.
+ */
+function refTokenEstimate() {
+  const short = paramVal("h3_resolution", "768P") === "480P" ? 480 : 768;
+  const canvasTokens = (w, h) => {
+    const r = Math.max(w / h, h / w) || 16 / 9;
+    return (short / 32) * Math.floor((short * r) / 32);
+  };
+
+  const ar = /^(\d+):(\d+)$/.exec($("aspect_ratio").value);
+  const base = sizeCtl.base();
+  const [cw, ch] = ar ? [Number(ar[1]), Number(ar[2])] : base ? [base.w, base.h] : [16, 9];
+
+  let t = 0;
+  for (const n of namedInputs()) {
+    if (n.media === "image" && state.named[n.field]?.media === "image") t += canvasTokens(cw, ch);
+  }
+  for (const s of usedSlots()) {
+    if (s.media === "image") {
+      const r = s.w && s.h ? Math.min(2.5, Math.max(s.w / s.h, s.h / s.w)) : 1;
+      t += 32 * Math.round(32 * r);
+    } else if (s.media === "video") {
+      t += canvasTokens(s.w || 16, s.h || 9) * 6.4 * (s.dur || 5);
+    } else if (s.media === "audio") {
+      t += 80 * (s.dur || 0);
+    }
+  }
+  return Math.round(t);
 }
 
 $("sizeMode").onclick = (e) => {
@@ -751,6 +889,10 @@ function buildInput() {
   for (const s of usedSlots()) groups[s.media].push(s.kind === "url" ? s.src : `<${s.name}>`);
 
   const input = { prompt: $("prompt").value.trim() };
+  for (const n of namedInputs()) {
+    const s = state.named[n.field];
+    if (s && s.media === n.media) input[n.field] = s.kind === "url" ? s.src : `<${s.name}>`;
+  }
   for (const [media, key] of Object.entries(MEDIA_KEY)) {
     const spec = m[key];
     const list = groups[media];
@@ -762,14 +904,15 @@ function buildInput() {
   if (m.size.kind === "aspect") {
     const ar = $("aspect_ratio").value;
     if (ar) input.aspect_ratio = ar;
-  } else {
+  } else if (m.size.kind === "dims") {
     input.image_size = imageSizeValue();
   }
 
   const vals = paramValues();
   for (const name of m.params) {
-    const spec = state.paramSpecs[name];
+    const spec = specOf(name);
     if (!spec) continue;
+    if (spec.onlyWith && !input[spec.onlyWith]) continue;
     let v = vals[name];
     if (spec.type === "text") {
       v = String(v || "").trim();
@@ -831,7 +974,7 @@ function loadForm() {
   if (typeof s.lockAR === "boolean") sizeCtl.lockAR = s.lockAR;
   const w = Number($("out_w").value), h = Number($("out_h").value);
   if (w && h) sizeCtl.ratio = w / h;
-  if (state.model?.size?.kind !== "aspect") {
+  if (state.model?.size?.kind === "dims") {
     const modes = state.model?.size?.modes;
     let mode = s.mode || "auto";
     if (modes && !modes.includes(mode)) mode = modes[0];
@@ -873,7 +1016,7 @@ function busy(on) {
 $("run").onclick = async () => {
   const refs = usedSlots();
   if (!$("prompt").value.trim()) return toast("Write a prompt first", "err");
-  if (refs.filter((s) => s.media === "image").length < (state.model?.images.min ?? 1)) {
+  if (refs.filter((s) => s.media === "image").length < (state.model?.images?.min ?? 0)) {
     return toast("Add at least one input image", "err");
   }
   state.lastModelKey = state.model.key;
@@ -883,7 +1026,7 @@ $("run").onclick = async () => {
   $("meta").hidden = true;
   $("logBox").hidden = true;
   $("logs").textContent = "";
-  showWorking(refs.length ? "Uploading references…" : "Submitting…");
+  showWorking(refs.length || namedInputs().some((n) => state.named[n.field]) ? "Uploading references…" : "Submitting…");
   startTicker();
 
   try {
@@ -891,6 +1034,9 @@ $("run").onclick = async () => {
       model: state.model.key,
       prompt: $("prompt").value.trim(),
       refs: refs.map((s) => ({ url: s.src, name: s.name, media: s.media })),
+      named: Object.fromEntries(namedInputs()
+        .filter((n) => state.named[n.field]?.media === n.media)
+        .map((n) => { const s = state.named[n.field]; return [n.field, { url: s.src, name: s.name, media: s.media }]; })),
       image_size: imageSizeValue(),
       aspect_ratio: $("aspect_ratio").value,
       params: paramValues(),
@@ -1020,7 +1166,7 @@ function resultCard(file, media, seed, idx) {
     <div class="result-actions">
       <a href="${local}" download="openfal-${seed ?? "out"}-${idx + 1}.${ext}">download</a>
       <button data-act="save">save to outputs/</button>
-      <button data-act="reuse">use as input 1</button>
+      <button data-act="reuse">use as input</button>
       <button data-act="open">open original</button>
     </div>`;
   if (media === "image") card.querySelector("img").onclick = () => openLightbox(local);
@@ -1036,12 +1182,18 @@ function resultCard(file, media, seed, idx) {
     toast(rr.ok ? `Saved to ${jj.path}` : jj.error, rr.ok ? "ok" : "err");
   };
   card.querySelector('[data-act="reuse"]').onclick = () => {
-    if (!accepts(state.model, media)) return toast(`${state.model.label} does not take ${media} references`, "err");
-    setSlot(0, {
+    const slot = {
       src: file.url, name: file.file_name || `result.${ext}`, kind: "url", media,
       w: file.width, h: file.height, dur: file.duration,
-    });
-    toast(`Result loaded as ${media} in slot 1`, "ok");
+    };
+    if (state.model.slots && accepts(state.model, media)) {
+      setSlot(0, slot);
+      return toast(`Result loaded as ${media} in slot 1`, "ok");
+    }
+    const n = namedInputs().find((x) => x.media === media);
+    if (!n) return toast(`${state.model.label} does not take ${media} input`, "err");
+    setNamed(n.field, slot);
+    toast(`Result loaded as the ${n.label}`, "ok");
   };
   return card;
 }
@@ -1063,6 +1215,8 @@ function renderResult(data) {
   const t = data.timings || {};
   const timing = Object.entries(t).map(([k, v]) => `${k} ${typeof v === "number" ? v.toFixed(1) + "s" : v}`).join(" · ");
 
+  // Wan reports the rewritten prompt as actual_prompt, MiniMax as expanded_prompt
+  const rewritten = data.actual_prompt ?? data.expanded_prompt;
   const meta = $("meta");
   meta.hidden = false;
   meta.innerHTML = [
@@ -1072,6 +1226,7 @@ function renderResult(data) {
     li.aspect_ratio ? `<span>ratio <b>${escapeHtml(li.aspect_ratio)}</b></span>` : "",
     video?.duration ? `<span><b>${Number(video.duration).toFixed(1)}</b> s${video.fps ? ` · ${video.fps} fps` : ""}</span>` : "",
     li.audio != null ? `<span>audio <b>${li.audio ? "on" : "off"}</b></span>` : "",
+    li.prompt_expansion_mode ? `<span>expansion <b>${escapeHtml(li.prompt_expansion_mode)}</b></span>` : "",
     data.seed != null ? `<span class="copyseed" title="Click to reuse this seed">seed <b>${data.seed}</b></span>` : "",
     li.num_inference_steps != null ? `<span>steps <b>${li.num_inference_steps}</b></span>` : "",
     li.guidance_scale != null ? `<span>cfg <b>${li.guidance_scale}</b></span>` : "",
@@ -1079,13 +1234,13 @@ function renderResult(data) {
     safetyParam ? `<span>${safetyParam} <b>${li[safetyParam]}</b></span>` : "",
     timing ? `<span>${escapeHtml(timing)}</span>` : "",
     // prompt expansion rewrites the prompt server-side; this is the text the model actually saw
-    data.actual_prompt && data.actual_prompt !== li.prompt
-      ? `<span class="copyprompt" title="${escapeHtml(data.actual_prompt)}">prompt rewritten · <b>click to use</b></span>` : "",
+    rewritten && rewritten !== li.prompt
+      ? `<span class="copyprompt" title="${escapeHtml(rewritten)}">prompt rewritten · <b>click to use</b></span>` : "",
   ].filter(Boolean).join("");
   const cs = meta.querySelector(".copyseed");
   if (cs) cs.onclick = () => { $("seed").value = data.seed; syncJson(); saveForm(); toast("Seed pinned", "ok"); };
   const cp = meta.querySelector(".copyprompt");
-  if (cp) cp.onclick = () => { $("prompt").value = data.actual_prompt; syncJson(); saveForm(); toast("Rewritten prompt loaded", "ok"); };
+  if (cp) cp.onclick = () => { $("prompt").value = rewritten; syncJson(); saveForm(); toast("Rewritten prompt loaded", "ok"); };
 }
 
 function openLightbox(src) {
@@ -1117,7 +1272,7 @@ function pushHistory(data) {
       url: data.video.url, width: data.video.width, height: data.video.height, duration: data.video.duration,
       fps: data.video.fps, content_type: data.video.content_type, file_name: data.video.file_name,
     } : undefined,
-    actual_prompt: data.actual_prompt,
+    actual_prompt: data.actual_prompt ?? data.expanded_prompt,
   });
   localStorage.setItem(HIST_KEY, JSON.stringify(items.slice(0, 40)));
   renderHistory();

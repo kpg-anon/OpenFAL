@@ -48,9 +48,19 @@ export const PARAMS = {
     field: "resolution", type: "select", label: "Resolution",
     options: ["480p", "720p", "1080p"], default: "1080p",
   },
+  // MiniMax spells the tiers with a capital P and has a 768 tier instead of 720
+  h3_resolution: {
+    field: "resolution", type: "select", label: "Resolution",
+    options: ["480P", "768P", "1080P"], default: "768P",
+  },
   duration: {
     field: "duration", type: "range", label: "Duration (s)",
     min: 2, max: 30, step: 1, default: 5,
+  },
+  // sent only when the named input in onlyWith is filled
+  middle_frame_time: {
+    field: "middle_frame_time", type: "range", label: "Middle frame at (s)",
+    min: 0.5, max: 14.5, step: 0.1, decimals: 1, default: 2.5, onlyWith: "middle_image_url",
   },
   audio: {
     field: "audio", type: "toggle", label: "Audio",
@@ -59,6 +69,10 @@ export const PARAMS = {
   prompt_expansion: {
     field: "enable_prompt_expansion", type: "toggle", label: "Prompt expansion",
     hint: "adds 20–60 s", default: true,
+  },
+  expansion_mode: {
+    field: "prompt_expansion_mode", type: "select", label: "Prompt expansion",
+    options: ["disabled", "balanced", "quality"], default: "balanced",
   },
   thinking: {
     field: "enable_thinking", type: "toggle", label: "Thinking",
@@ -93,7 +107,10 @@ function normalizeSize(v, model) {
   return model.size.modes?.includes("auto") ? "auto" : "square_hd";
 }
 
-const REQUIRED = ["key", "id", "label", "images", "size", "safety"];
+const REQUIRED = ["key", "id", "label", "size", "safety"];
+
+/** PARAMS entry with the model's own overrides (a narrower range, say) applied on top. */
+export const paramSpec = (model, name) => ({ ...PARAMS[name], ...model.overrides?.[name] });
 
 /** Reference media a model can take, and the spec key that describes each. */
 export const MEDIA = { image: "images", video: "videos", audio: "audios" };
@@ -112,7 +129,21 @@ export function defineModel(spec) {
       throw new Error(`Model "${spec.key}" uses unknown param "${p}" — add it to PARAMS in models/_schema.js`);
     }
   }
-  if (!["dims", "aspect"].includes(spec.size.kind)) {
+  for (const p of Object.keys(spec.overrides || {})) {
+    if (!(spec.params || []).includes(p)) {
+      throw new Error(`Model "${spec.key}" overrides param "${p}", which is not in its params`);
+    }
+  }
+  if (!spec.images && !spec.named?.length) {
+    throw new Error(`Model "${spec.key}" takes no input at all: give it images or named inputs`);
+  }
+  for (const n of spec.named || []) {
+    if (!n.field || !n.label || !MEDIA[n.media]) {
+      throw new Error(`Model "${spec.key}" has a named input without field, label or a known media type`);
+    }
+  }
+  // "none": the endpoint has no size or ratio field; the output follows an input frame
+  if (!["dims", "aspect", "none"].includes(spec.size.kind)) {
     throw new Error(`Model "${spec.key}" has unknown size.kind "${spec.size.kind}"`);
   }
   if (spec.safety.param && spec.safety.value === undefined) {
@@ -130,19 +161,26 @@ export function defineModel(spec) {
     blurb: "", note: "", docs: "", hosting: "fal", params: [], defaults: {}, pricing: {},
     // gated = the provider enforces its own policy above fal's dial, so the dial is not the story
     order: 100, gated: false, output: "image", videos: null, audios: null,
+    named: [], overrides: {},
     ...spec,
-    images: { min: 1, field: "image_urls", ...spec.images },
+    images: spec.images ? { min: 1, field: "image_urls", ...spec.images } : null,
     // slots in the UI grid, shared by every media type the model takes
-    slots: spec.slots ?? spec.images.max,
+    slots: spec.slots ?? spec.images?.max ?? 0,
   };
 }
 
 /**
  * Assembles one model's fal payload from the generic form body.
- * `b.params` is keyed by PARAMS name; `refs` maps media type -> already-uploaded URLs.
+ * `b.params` is keyed by PARAMS name; `refs` maps media type -> already-uploaded URLs, and
+ * `refs.named` maps a named input's field -> its uploaded URL.
  */
 export function buildPayload(model, b, refs) {
   const input = { prompt: String(b.prompt || "").trim() };
+
+  for (const n of model.named) {
+    const url = refs.named?.[n.field];
+    if (url) input[n.field] = url;
+  }
 
   for (const [media, key] of Object.entries(MEDIA)) {
     const spec = model[key];
@@ -156,13 +194,14 @@ export function buildPayload(model, b, refs) {
   if (model.size.kind === "aspect") {
     const ar = String(b.aspect_ratio ?? model.size.default ?? "");
     if (ar && model.size.options.includes(ar)) input.aspect_ratio = ar;
-  } else {
+  } else if (model.size.kind === "dims") {
     input.image_size = normalizeSize(b.image_size, model);
   }
 
   const sent = b.params || {};
   for (const name of model.params) {
-    const spec = PARAMS[name];
+    const spec = paramSpec(model, name);
+    if (spec.onlyWith && !input[spec.onlyWith]) continue;
     const fallback = model.defaults[name] ?? spec.default;
     let v = sent[name];
     if (v === undefined || v === null || v === "") v = fallback;
@@ -194,5 +233,9 @@ export function buildPayload(model, b, refs) {
     const s = Number(b.seed);
     if (Number.isFinite(s)) input.seed = Math.trunc(s);
   }
+
+  // cross-field rules the endpoint enforces; checking here gives a clearer message than fal's 422
+  const problem = model.validate?.(input);
+  if (problem) throw Object.assign(new Error(problem), { status: 400 });
   return input;
 }

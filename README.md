@@ -3,7 +3,7 @@
 A local, self-hosted playground for [fal.ai](https://fal.ai) **image-editing** endpoints. One UI,
 one tab per model, your API key held server-side and never exposed to the browser.
 
-![models](https://img.shields.io/badge/models-7-7c6cff) ![license](https://img.shields.io/badge/license-MIT-4ad2c8)
+![models](https://img.shields.io/badge/models-9-7c6cff) ![license](https://img.shields.io/badge/license-MIT-4ad2c8)
 
 ![OpenFAL — the Seedream v4 Edit tab, showing per-model reference slots, output size controls and the live cost estimate](docs/screenshot.png)
 
@@ -48,8 +48,9 @@ so it never appears in page source or in a request from the tab.
 
 ## Features
 
-- **Six image-editing models and one reference-to-video model** behind tabs, each with its own schema, parameters and pricing
-- **Reference slots** (1–9 depending on model) — drag, click, paste, or drop a URL. Image models take images; Wan 3.0 also takes video and audio clips
+- **Six image-editing models and three video models** behind tabs, each with its own schema, parameters and pricing
+- **Reference slots** (1–9 depending on model) — drag, click, paste, or drop a URL. Image models take images; Wan 3.0 and H3 Max Reference-to-Video also take video and audio clips
+- **Named inputs** for fields that take one file each: first, middle and last frame, and a soundtrack (MiniMax H3 Max)
 - **Exact output sizing** with input-relative scaling, a long-side cap and step snapping
 - **Input aspect-ratio detection** for ratio-based models — reads image 1's real geometry and pins
   the dropdown to the closest supported ratio, instead of leaving the shape to `auto`
@@ -69,6 +70,8 @@ so it never appears in page source or in a request from the tab.
 | Nano Banana (Gemini 2.5 Flash) | `fal-ai/gemini-25-flash-image/edit` | 1–3 | aspect ratio | `safety_tolerance: 6` |
 | Nano Banana 2 (Gemini 3 Pro) | `fal-ai/nano-banana-2/edit` | 1–6† | aspect ratio × 1K/2K/4K | `safety_tolerance: "6"` |
 | Wan 3.0 Reference-to-Video | `alibaba/wan-3.0/reference-to-video` | 0–9‡ images, videos, audio | aspect ratio × 480p/720p/1080p, 2–30 s | `enable_safety_checker: false`§ |
+| H3 Max Image-to-Video | `minimax/h3-max/image-to-video` | first / last frame, soundtrack, all optional | follows the frame × 480P/768P/1080P, 1–15 s | `enable_safety_checker: false`¶ |
+| H3 Max Reference-to-Video | `minimax/h3-max/reference-to-video` | 0–9‖ images, videos, audio, plus first / middle / last frame and soundtrack | aspect ratio × 480P/768P/1080P, 1–15 s | `enable_safety_checker: false`¶ |
 
 \* HY-WU normalises output to ~1 MP regardless of what you ask for — see [Findings](#findings).
 
@@ -81,6 +84,21 @@ are billed on top at a rate fal does not publish, so the cost estimate leaves th
 
 § fal documents that disabling the checker "requires account authorization; unauthorized requests are
 always checked." The flag is sent, but on an ordinary account it has no effect.
+
+‖ The endpoint accepts 9 images, 3 videos and 3 audio clips (12 files in all); the UI grid holds 9 of any
+mix. Videos and audio clips must be 2–15 s each and 15 s combined. The prompt names them "Image 1",
+"Video 1", "Audio 1", as for Wan. A middle frame needs both a first and a last frame and 480P or 768P;
+its time is the **Middle frame at** slider, sent only when a middle frame is set. A soundtrack cannot be
+combined with reference audio. Output is billed at $0.05 / $0.08 / $0.16 per second for 480P / 768P /
+1080P. Each request includes 4,096 reference tokens; above that fal bills $0.02 per 1,000, and the
+first / middle / last frames count too. The cost line estimates the tokens from fal's published examples
+(a square reference image is 1,024 tokens, a 5 s 16:9 video at 768P is 32,256), so treat it as an
+estimate.
+
+¶ fal's schema for both H3 Max endpoints describes the flag only as "If set to true, the safety checker
+will be enabled", with no authorisation requirement. Whether MiniMax honours `false` has not been
+checked against a live run. Both endpoints also take `prompt_expansion_mode` (`disabled` / `balanced` /
+`quality`), which fal marks as required; it is always sent.
 
 ## Adding a model
 
@@ -100,12 +118,15 @@ export default defineModel({
   hosting: "fal",                                              // "fal" | "partner"
   safety: { param: "enable_safety_checker", value: false, kind: "off" },
   note: "Shown in the panel under the tabs.",
-  images: { min: 1, max: 3, field: "image_urls" },             // or field: "image_url"
+  images: { min: 1, max: 3, field: "image_urls" },             // or field: "image_url", or null
   // optional: videos / audios take { max, field }, slots sets the grid size, output: "video"
-  size: { kind: "dims", modes: ["auto", "preset", "custom"] }, // or kind: "aspect"
+  // optional: named: [{ field: "image_url", label: "first frame", media: "image" }] for one-file fields
+  size: { kind: "dims", modes: ["auto", "preset", "custom"] }, // or kind: "aspect" / "none"
   params: ["steps", "guidance", "num_images", "output_format"],
   defaults: { steps: 40 },
   pricing: { perImage: 0.03 },                                 // or { mp: 0.10 }
+  // optional: overrides: { duration: { max: 15 } } narrows a shared PARAMS control for this model
+  // optional: validate(input) returns an error string for a combination the endpoint rejects
 });
 ```
 

@@ -102,6 +102,8 @@ code { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-si
 /* ------------------------------------------------------------------- slots */
 
 .slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+.slots[hidden] { display: none; }
+.named-slots { grid-template-columns: repeat(var(--cols, 3), 1fr); }
 
 .slot {
   position: relative;
@@ -126,7 +128,10 @@ code { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-si
   font-size: 10px; padding: 2px 6px; border-radius: 5px;
   background: rgba(0, 0, 0, .68); color: #cfd4e3;
   font-family: ui-monospace, Consolas, monospace;
+  max-width: calc(100% - 12px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* named slots are narrower; a bottom tag keeps the label clear of the remove button */
+.named-slots .slot .tag { top: auto; bottom: 6px; }
 .slot .kill {
   position: absolute; right: 5px; top: 5px;
   width: 20px; height: 20px; border-radius: 6px;
